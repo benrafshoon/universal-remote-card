@@ -1,5 +1,5 @@
 import { css, CSSResult, html, PropertyValues } from 'lit';
-import { customElement, property } from 'lit/decorators.js';
+import { customElement, eventOptions, property } from 'lit/decorators.js';
 
 import {
 	ActionType,
@@ -21,6 +21,10 @@ import {
 import { buildStyles } from '../utils/styles';
 import { BaseRemoteElement } from './base-remote-element';
 
+const WHEEL_THRESHOLD = 30;
+const WHEEL_IDLE_MS = 160;
+const WHEEL_REARM_MS = 80;
+
 @customElement('remote-touchpad')
 export class RemoteTouchpad extends BaseRemoteElement {
 	@property() config!: ITouchpadConfig;
@@ -35,6 +39,17 @@ export class RemoteTouchpad extends BaseRemoteElement {
 	holdMove: boolean = false;
 	direction?: DirectionAction;
 	fireDragAction: boolean = true;
+
+	wheelIdleTimer?: ReturnType<typeof setTimeout>;
+	wheelAccX: number = 0;
+	wheelAccY: number = 0;
+	wheelLock?: {
+		axis: 'x' | 'y';
+		sign: number;
+		peak: number;
+		min: number;
+		firedAt: number;
+	};
 
 	async onClick(e: PointerEvent) {
 		e.stopImmediatePropagation();
@@ -257,6 +272,113 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		}, holdTime);
 	}
 
+	resetWheel() {
+		clearTimeout(this.wheelIdleTimer);
+		this.wheelIdleTimer = undefined;
+		this.wheelAccX = 0;
+		this.wheelAccY = 0;
+		this.wheelLock = undefined;
+	}
+
+	@eventOptions({ passive: false })
+	async onWheel(e: WheelEvent) {
+		if (e.ctrlKey) {
+			return;
+		}
+		if (e.cancelable) {
+			e.preventDefault();
+		}
+		e.stopPropagation();
+
+		const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
+		const dx = e.deltaX * scale;
+		const dy = e.deltaY * scale;
+
+		clearTimeout(this.wheelIdleTimer);
+		this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
+
+		const now = performance.now();
+		if (this.wheelLock) {
+			const lock = this.wheelLock;
+			const sameDelta = lock.axis === 'x' ? dx : dy;
+			const otherDelta = lock.axis === 'x' ? dy : dx;
+			const sameMag = Math.abs(sameDelta);
+			const otherMag = Math.abs(otherDelta);
+			const sameSign = Math.sign(sameDelta);
+			const elapsed = now - lock.firedAt;
+
+			const reversed =
+				elapsed >= WHEEL_REARM_MS &&
+				sameSign !== 0 &&
+				sameSign !== lock.sign &&
+				sameMag >= 4;
+			const switchedAxis =
+				elapsed >= WHEEL_REARM_MS && otherMag > sameMag * 2 && otherMag >= 8;
+
+			if (!reversed && !switchedAxis) {
+				if (sameMag > lock.peak && lock.min === Infinity) {
+					lock.peak = sameMag;
+				} else if (
+					sameMag < lock.peak * 0.6 ||
+					(elapsed > 120 && sameMag < lock.peak)
+				) {
+					lock.min = Math.min(lock.min, sameMag);
+				}
+
+				const resurged =
+					lock.min < Infinity &&
+					sameSign === lock.sign &&
+					sameMag > Math.max(lock.min * 2, 12);
+
+				if (!resurged) {
+					return;
+				}
+			}
+
+			this.wheelLock = undefined;
+		}
+
+		this.wheelAccX += dx;
+		this.wheelAccY += dy;
+
+		const absX = Math.abs(this.wheelAccX);
+		const absY = Math.abs(this.wheelAccY);
+		if (Math.max(absX, absY) < WHEEL_THRESHOLD) {
+			return;
+		}
+
+		const horizontal = absX > absY;
+		const acc = horizontal ? this.wheelAccX : this.wheelAccY;
+		const direction: DirectionAction = horizontal
+			? acc > 0
+				? 'right'
+				: 'left'
+			: acc > 0
+				? 'down'
+				: 'up';
+
+		this.wheelLock = {
+			axis: horizontal ? 'x' : 'y',
+			sign: Math.sign(acc),
+			peak: Math.abs(horizontal ? dx : dy),
+			min: Infinity,
+			firedAt: now,
+		};
+		this.wheelAccX = 0;
+		this.wheelAccY = 0;
+
+		const actions = this.config[direction] as IActions | undefined;
+		if (actions) {
+			this.fireHapticEvent('light');
+			await this.sendAction('tap_action', actions);
+		}
+	}
+
+	disconnectedCallback() {
+		this.resetWheel();
+		super.disconnectedCallback();
+	}
+
 	render() {
 		return html`
 			<toucharea
@@ -268,6 +390,7 @@ export class RemoteTouchpad extends BaseRemoteElement {
 				@pointercancel=${this.onPointerCancel}
 				@pointerleave=${this.onPointerLeave}
 				@contextmenu=${this.onContextMenu}
+				@wheel=${this.onWheel}
 			>
 				<div class="toucharea-row" part="top-row">
 					<remote-icon-label
@@ -408,6 +531,7 @@ export class RemoteTouchpad extends BaseRemoteElement {
 						var(--primary-background-color, rgb(111, 118, 125))
 					);
 					touch-action: none;
+					overscroll-behavior: none;
 					text-align: center;
 					position: relative;
 					overflow: hidden;
