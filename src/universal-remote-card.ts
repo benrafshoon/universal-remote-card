@@ -554,12 +554,7 @@ class UniversalRemoteCard extends LitElement {
 	}
 
 	willUpdate() {
-		this.editMode = Boolean(
-			document
-				.querySelector('home-assistant')
-				?.shadowRoot?.querySelector('hui-dialog-edit-card')
-				?.shadowRoot?.querySelector('ha-dialog'),
-		);
+		this.editMode = this.isEditDialogOpen();
 
 		this.rtl = getComputedStyle(this).direction == 'rtl';
 		if (this.rtl) {
@@ -633,6 +628,91 @@ class UniversalRemoteCard extends LitElement {
 		return false;
 	}
 
+	private isEditDialogOpen(): boolean {
+		return Boolean(
+			document
+				.querySelector('home-assistant')
+				?.shadowRoot?.querySelector('hui-dialog-edit-card')
+				?.shadowRoot?.querySelector('ha-dialog'),
+		);
+	}
+
+	private getNavigationPad(): BaseRemoteElement | null {
+		return (this.shadowRoot?.querySelector('remote-circlepad') ??
+			this.shadowRoot?.querySelector(
+				'remote-touchpad',
+			)) as BaseRemoteElement | null;
+	}
+
+	private _onWindowKey = (e: KeyboardEvent) => {
+		if (
+			!this.config?.capture_keyboard ||
+			!this.isConnected ||
+			!this.hass ||
+			!this.renderTemplate(this.config.capture_keyboard, this.getContext()) ||
+			this.isEditDialogOpen()
+		) {
+			return;
+		}
+
+		const rect = this.getBoundingClientRect();
+		if (
+			(rect.width === 0 && rect.height === 0) ||
+			getComputedStyle(this).visibility === 'hidden'
+		) {
+			return;
+		}
+
+		if (e.ctrlKey || e.metaKey || e.altKey) {
+			return;
+		}
+
+		const path = e.composedPath();
+		if (path.includes(this)) {
+			return;
+		}
+
+		for (const node of path) {
+			if (!(node instanceof HTMLElement)) {
+				continue;
+			}
+			const tag = node.tagName;
+			if (
+				tag === 'INPUT' ||
+				tag === 'TEXTAREA' ||
+				tag === 'SELECT' ||
+				node.isContentEditable ||
+				tag === 'DIALOG' ||
+				tag.endsWith('-DIALOG') ||
+				tag === 'HA-QUICK-BAR' ||
+				node.getAttribute('role') === 'dialog' ||
+				node.getAttribute('aria-modal') === 'true'
+			) {
+				return;
+			}
+		}
+
+		this.onKey(e);
+	};
+
+	private _onWindowBlur = () => {
+		this.getNavigationPad()?.endAction();
+	};
+
+	connectedCallback() {
+		super.connectedCallback();
+		window.addEventListener('keydown', this._onWindowKey, { capture: true });
+		window.addEventListener('keyup', this._onWindowKey, { capture: true });
+		window.addEventListener('blur', this._onWindowBlur);
+	}
+
+	disconnectedCallback() {
+		window.removeEventListener('keydown', this._onWindowKey, { capture: true });
+		window.removeEventListener('keyup', this._onWindowKey, { capture: true });
+		window.removeEventListener('blur', this._onWindowBlur);
+		super.disconnectedCallback();
+	}
+
 	firstUpdated() {
 		this.addEventListener('dialog-show', this.showDialog);
 		this.addEventListener('urc-attributes', this.onAttributeEvent);
@@ -643,9 +723,10 @@ class UniversalRemoteCard extends LitElement {
 			return;
 		}
 
-		const button = this.shadowRoot?.querySelector(
-			`[key="${e.key}"]`,
-		) as RemoteButton;
+		const button = Array.from(
+			this.shadowRoot?.querySelectorAll('[key]') ?? [],
+		).find((el) => el.getAttribute('key') === e.key) as
+			RemoteButton | undefined;
 		const direction = e.type == 'keydown' ? 'Down' : 'Up';
 		if (button) {
 			e.preventDefault();
@@ -665,23 +746,18 @@ class UniversalRemoteCard extends LitElement {
 		}
 
 		if (NAVIGATION_KEYS.includes(e.key)) {
-			e.preventDefault();
-			e.stopImmediatePropagation();
-			if (!e.repeat) {
-				for (const type of ['circlepad', 'touchpad']) {
-					const element = this.shadowRoot?.querySelector(
-						`remote-${type}`,
-					) as BaseRemoteElement;
-					if (element) {
-						await element.onKey(
-							new window.KeyboardEvent(e.type, {
-								...e,
-								key: e.key,
-								shiftKey: e.shiftKey,
-							}),
-						);
-						return;
-					}
+			const element = this.getNavigationPad();
+			if (element) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				if (!e.repeat) {
+					await element.onKey(
+						new window.KeyboardEvent(e.type, {
+							...e,
+							key: e.key,
+							shiftKey: e.shiftKey,
+						}),
+					);
 				}
 			}
 		}

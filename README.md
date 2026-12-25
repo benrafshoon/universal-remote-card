@@ -632,6 +632,8 @@ Send a global search query to your media platform using the action or default bu
 
 Not to be confused with keyboard input to platforms. You can control the elements of this card with your keyboard. By default you can focus on any element in the remote by tabbing to or click on it and then actuating it with the arrow or space/enter keys. You can also assign any key to any button using the `Keyboard Key` field at the bottom of the interactions pane. This button will then actuate when you press this key. All actions are supported when using keyboard interactions. For easier navigational input, any arrow or space/enter keys you type while focused on the remote card itself will be sent to the first circlepad or touchpad in the remote if not assigned to a button. Multi touch and clickwheel actions can be forwarded to touchpads and circlepads by holding down the shift key.
 
+Set `capture_keyboard: true` (or enable **Capture keyboard** under General → Miscellaneous) to capture these navigation keys (`ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Enter`, `Space`, plus `Shift` variants and configured button `keypress` bindings) globally whenever the card is visible, without needing to focus the card or touchpad first. Keyboard capture is automatically paused when typing in text inputs, when a dialog or the card editor is open, or when `Ctrl`/`Meta`/`Alt` modifiers are held.
+
 ## Icons
 
 <img src="https://raw.githubusercontent.com/Nerwyn/universal-remote-card/main/assets/editor_icons.png" width="600"/>

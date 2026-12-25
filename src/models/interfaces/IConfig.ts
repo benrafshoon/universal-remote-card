@@ -25,6 +25,7 @@ export interface IConfig {
 
 	styles?: string;
 	haptics?: boolean;
+	capture_keyboard?: boolean;
 
 	hold_time?: number;
 	repeat_delay?: number;

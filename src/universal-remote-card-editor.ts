@@ -2151,6 +2151,14 @@ export class UniversalRemoteCardEditor extends LitElement {
 						},
 						HAPTICS,
 					)}
+					${this.buildSelector(
+						'Capture keyboard',
+						'capture_keyboard',
+						{
+							boolean: {},
+						},
+						false,
+					)}
 					<div class="selector-margin">
 						${this.buildSelector('Title', 'title', {
 							text: {},
