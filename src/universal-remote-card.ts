@@ -644,21 +644,22 @@ class UniversalRemoteCard extends LitElement {
 			)) as BaseRemoteElement | null;
 	}
 
+	private isVisible(): boolean {
+		const rect = this.getBoundingClientRect();
+		return (
+			(rect.width > 0 || rect.height > 0) &&
+			getComputedStyle(this).visibility !== 'hidden'
+		);
+	}
+
 	private _onWindowKey = (e: KeyboardEvent) => {
 		if (
 			!this.config?.capture_keyboard ||
 			!this.isConnected ||
 			!this.hass ||
 			!this.renderTemplate(this.config.capture_keyboard, this.getContext()) ||
-			this.isEditDialogOpen()
-		) {
-			return;
-		}
-
-		const rect = this.getBoundingClientRect();
-		if (
-			(rect.width === 0 && rect.height === 0) ||
-			getComputedStyle(this).visibility === 'hidden'
+			this.isEditDialogOpen() ||
+			!this.isVisible()
 		) {
 			return;
 		}
@@ -695,6 +696,41 @@ class UniversalRemoteCard extends LitElement {
 		this.onKey(e);
 	};
 
+	private _onNavigate = (e: NavigateEvent) => {
+		const currentIndex = window.navigation?.currentEntry?.index;
+		if (
+			e.navigationType !== 'traverse' ||
+			!e.userInitiated ||
+			!e.cancelable ||
+			currentIndex == null ||
+			e.destination.index >= currentIndex ||
+			!this.isConnected ||
+			!this.hass ||
+			this.isEditDialogOpen() ||
+			!this.isVisible() ||
+			this.shadowRoot?.querySelector('remote-dialog[open]')
+		) {
+			return;
+		}
+
+		const touchpad = this.shadowRoot?.querySelector(
+			'remote-touchpad',
+		) as BaseRemoteElement | null;
+		const toucharea = touchpad?.shadowRoot?.querySelector('toucharea');
+		if (!touchpad || !toucharea?.matches(':hover')) {
+			return;
+		}
+
+		const backConfig = this.getElementConfig('back');
+		if (!Object.keys(backConfig).length) {
+			return;
+		}
+
+		e.preventDefault();
+		touchpad.fireHapticEvent('light');
+		touchpad.sendAction('tap_action', backConfig);
+	};
+
 	private _onWindowBlur = () => {
 		this.getNavigationPad()?.endAction();
 	};
@@ -704,12 +740,14 @@ class UniversalRemoteCard extends LitElement {
 		window.addEventListener('keydown', this._onWindowKey, { capture: true });
 		window.addEventListener('keyup', this._onWindowKey, { capture: true });
 		window.addEventListener('blur', this._onWindowBlur);
+		window.navigation?.addEventListener('navigate', this._onNavigate);
 	}
 
 	disconnectedCallback() {
 		window.removeEventListener('keydown', this._onWindowKey, { capture: true });
 		window.removeEventListener('keyup', this._onWindowKey, { capture: true });
 		window.removeEventListener('blur', this._onWindowBlur);
+		window.navigation?.removeEventListener('navigate', this._onNavigate);
 		super.disconnectedCallback();
 	}
 

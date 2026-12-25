@@ -374,6 +374,12 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		}
 	}
 
+	onPointerEnter() {
+		if (window.navigation?.currentEntry?.index === 0) {
+			window.history.pushState(window.history.state, '', window.location.href);
+		}
+	}
+
 	disconnectedCallback() {
 		this.resetWheel();
 		super.disconnectedCallback();
@@ -388,6 +394,7 @@ export class RemoteTouchpad extends BaseRemoteElement {
 				@pointerup=${this.onPointerUp}
 				@pointermove=${this.onPointerMove}
 				@pointercancel=${this.onPointerCancel}
+				@pointerenter=${this.onPointerEnter}
 				@pointerleave=${this.onPointerLeave}
 				@contextmenu=${this.onContextMenu}
 				@wheel=${this.onWheel}
