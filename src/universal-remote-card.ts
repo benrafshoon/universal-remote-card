@@ -36,6 +36,64 @@ import { NAVIGATION_KEYS } from './models/constants';
 import { platforms } from './models/maps/platforms';
 import { buildStyles, capitalizeWords } from './utils/styles';
 
+const backGuardCards = new Set<UniversalRemoteCard>();
+const backGuardKeys = new Set<string>();
+
+function silentIntercept(e: NavigateEvent, after?: () => void) {
+	e.intercept({
+		scroll: 'manual',
+		focusReset: 'manual',
+		handler() {
+			if (after) {
+				queueMicrotask(after);
+			}
+		},
+	});
+}
+
+function onBackGuardNavigate(e: NavigateEvent) {
+	const current = window.navigation?.currentEntry;
+	if (e.navigationType !== 'traverse' || !current) {
+		return;
+	}
+
+	const sameUrl = e.canIntercept && e.destination.url === current.url;
+
+	if (!e.userInitiated) {
+		if (sameUrl && backGuardKeys.has(e.destination.key)) {
+			silentIntercept(e);
+		}
+		return;
+	}
+
+	if (e.destination.index >= current.index) {
+		return;
+	}
+
+	const prevStep = sameUrl && e.destination.index === current.index - 1;
+
+	for (const card of backGuardCards) {
+		const target = card.getHoveredTouchpadBack();
+		if (!target) {
+			continue;
+		}
+		if (prevStep) {
+			silentIntercept(e, () => window.history.forward());
+		} else if (e.cancelable) {
+			e.preventDefault();
+		} else {
+			return;
+		}
+		target.touchpad.fireHapticEvent('light');
+		target.touchpad.sendAction('tap_action', target.backConfig);
+		return;
+	}
+
+	if (prevStep && backGuardKeys.has(current.key)) {
+		silentIntercept(e, () => window.history.back());
+	}
+}
+
 console.info(
 	`%c UNIVERSAL-REMOTE-CARD v${packageInfo.version}`,
 	'color: white; font-weight: bold; background: green',
@@ -263,6 +321,7 @@ class UniversalRemoteCard extends LitElement {
 			.hass=${this.hass}
 			.config=${actions}
 			.icons=${this.config.custom_icons}
+			@pointerover=${this._ensureBackGuard}
 		></remote-touchpad>`;
 	}
 
@@ -696,40 +755,49 @@ class UniversalRemoteCard extends LitElement {
 		this.onKey(e);
 	};
 
-	private _onNavigate = (e: NavigateEvent) => {
-		const currentIndex = window.navigation?.currentEntry?.index;
+	private _ensureBackGuard = () => {
+		const nav = window.navigation;
+		const current = nav?.currentEntry;
+		if (!nav || !current || !this.getHoveredTouchpadBack()) {
+			return;
+		}
+		const prev = nav.entries()[current.index - 1];
 		if (
-			e.navigationType !== 'traverse' ||
-			!e.userInitiated ||
-			!e.cancelable ||
-			currentIndex == null ||
-			e.destination.index >= currentIndex ||
+			backGuardKeys.has(current.key) &&
+			prev?.sameDocument &&
+			prev.url === current.url
+		) {
+			return;
+		}
+		window.history.pushState(window.history.state, '', window.location.href);
+		if (nav.currentEntry) {
+			backGuardKeys.add(nav.currentEntry.key);
+		}
+	};
+
+	getHoveredTouchpadBack(): {
+		touchpad: BaseRemoteElement;
+		backConfig: IElementConfig;
+	} | null {
+		const dialog = this.shadowRoot?.querySelector(
+			'remote-dialog',
+		) as RemoteDialog | null;
+		const touchpad = this.shadowRoot?.querySelector(
+			'remote-touchpad',
+		) as BaseRemoteElement | null;
+		if (
 			!this.isConnected ||
 			!this.hass ||
 			this.isEditDialogOpen() ||
 			!this.isVisible() ||
-			this.shadowRoot?.querySelector('remote-dialog[open]')
+			dialog?.open ||
+			!touchpad?.shadowRoot?.querySelector('toucharea')?.matches(':hover')
 		) {
-			return;
+			return null;
 		}
-
-		const touchpad = this.shadowRoot?.querySelector(
-			'remote-touchpad',
-		) as BaseRemoteElement | null;
-		const toucharea = touchpad?.shadowRoot?.querySelector('toucharea');
-		if (!touchpad || !toucharea?.matches(':hover')) {
-			return;
-		}
-
 		const backConfig = this.getElementConfig('back');
-		if (!Object.keys(backConfig).length) {
-			return;
-		}
-
-		e.preventDefault();
-		touchpad.fireHapticEvent('light');
-		touchpad.sendAction('tap_action', backConfig);
-	};
+		return Object.keys(backConfig).length ? { touchpad, backConfig } : null;
+	}
 
 	private _onWindowBlur = () => {
 		this.getNavigationPad()?.endAction();
@@ -740,14 +808,18 @@ class UniversalRemoteCard extends LitElement {
 		window.addEventListener('keydown', this._onWindowKey, { capture: true });
 		window.addEventListener('keyup', this._onWindowKey, { capture: true });
 		window.addEventListener('blur', this._onWindowBlur);
-		window.navigation?.addEventListener('navigate', this._onNavigate);
+		backGuardCards.add(this);
+		window.navigation?.addEventListener('navigate', onBackGuardNavigate);
 	}
 
 	disconnectedCallback() {
 		window.removeEventListener('keydown', this._onWindowKey, { capture: true });
 		window.removeEventListener('keyup', this._onWindowKey, { capture: true });
 		window.removeEventListener('blur', this._onWindowBlur);
-		window.navigation?.removeEventListener('navigate', this._onNavigate);
+		backGuardCards.delete(this);
+		if (!backGuardCards.size && !backGuardKeys.size) {
+			window.navigation?.removeEventListener('navigate', onBackGuardNavigate);
+		}
 		super.disconnectedCallback();
 	}
 
