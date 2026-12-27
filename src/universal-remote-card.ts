@@ -322,6 +322,7 @@ class UniversalRemoteCard extends LitElement {
 			.config=${actions}
 			.icons=${this.config.custom_icons}
 			@pointerover=${this._ensureBackGuard}
+			@pointerdown=${this._ensureBackGuard}
 		></remote-touchpad>`;
 	}
 
@@ -712,6 +713,9 @@ class UniversalRemoteCard extends LitElement {
 	}
 
 	private _onWindowKey = (e: KeyboardEvent) => {
+		if (e.type === 'keydown') {
+			this._ensureBackGuard();
+		}
 		if (
 			!this.config?.capture_keyboard ||
 			!this.isConnected ||
@@ -758,14 +762,15 @@ class UniversalRemoteCard extends LitElement {
 	private _ensureBackGuard = () => {
 		const nav = window.navigation;
 		const current = nav?.currentEntry;
-		if (!nav || !current || !this.getHoveredTouchpadBack()) {
+		if (!nav || !current || navigator.userActivation?.hasBeenActive === false) {
 			return;
 		}
 		const prev = nav.entries()[current.index - 1];
 		if (
-			backGuardKeys.has(current.key) &&
-			prev?.sameDocument &&
-			prev.url === current.url
+			(backGuardKeys.has(current.key) &&
+				prev?.sameDocument &&
+				prev.url === current.url) ||
+			!this.getHoveredTouchpadBack()
 		) {
 			return;
 		}
