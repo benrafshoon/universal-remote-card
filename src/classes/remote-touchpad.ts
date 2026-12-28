@@ -21,9 +21,12 @@ import {
 import { buildStyles } from '../utils/styles';
 import { BaseRemoteElement } from './base-remote-element';
 
-const WHEEL_THRESHOLD = 30;
+const WHEEL_THRESHOLD = 25;
+const WHEEL_STEP_PX = 180;
+const WHEEL_MOMENTUM_STEP_PX = 550;
+const WHEEL_MOMENTUM_MIN_DELTA = 16;
+const WHEEL_MIN_INTERVAL_MS = 120;
 const WHEEL_IDLE_MS = 160;
-const WHEEL_REARM_MS = 80;
 
 @customElement('remote-touchpad')
 export class RemoteTouchpad extends BaseRemoteElement {
@@ -43,12 +46,14 @@ export class RemoteTouchpad extends BaseRemoteElement {
 	wheelIdleTimer?: ReturnType<typeof setTimeout>;
 	wheelAccX: number = 0;
 	wheelAccY: number = 0;
-	wheelLock?: {
+	wheelTrack?: {
 		axis: 'x' | 'y';
 		sign: number;
-		peak: number;
-		min: number;
 		firedAt: number;
+		stepAcc: number;
+		revAcc: number;
+		crossAcc: number;
+		inMomentum: boolean;
 	};
 
 	async onClick(e: PointerEvent) {
@@ -277,11 +282,38 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		this.wheelIdleTimer = undefined;
 		this.wheelAccX = 0;
 		this.wheelAccY = 0;
-		this.wheelLock = undefined;
+		this.wheelTrack = undefined;
+	}
+
+	async fireWheelStep(
+		axis: 'x' | 'y',
+		sign: number,
+		now: number,
+		inMomentum: boolean = false,
+	) {
+		this.wheelTrack = {
+			axis,
+			sign,
+			firedAt: now,
+			stepAcc: 0,
+			revAcc: 0,
+			crossAcc: 0,
+			inMomentum,
+		};
+		this.wheelAccX = 0;
+		this.wheelAccY = 0;
+
+		const direction: DirectionAction =
+			axis === 'x' ? (sign > 0 ? 'right' : 'left') : sign > 0 ? 'down' : 'up';
+		const actions = this.config[direction] as IActions | undefined;
+		if (actions) {
+			this.fireHapticEvent('light');
+			await this.sendAction('tap_action', actions);
+		}
 	}
 
 	@eventOptions({ passive: false })
-	async onWheel(e: WheelEvent) {
+	async onWheel(e: WheelEvent & { readonly momentum?: boolean }) {
 		if (e.ctrlKey) {
 			return;
 		}
@@ -293,49 +325,85 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
 		const dx = e.deltaX * scale;
 		const dy = e.deltaY * scale;
+		const now = performance.now();
+
+		if (e.momentum) {
+			const track = this.wheelTrack;
+			if (!track) {
+				return;
+			}
+			if (!track.inMomentum) {
+				track.inMomentum = true;
+				track.stepAcc = 0;
+			}
+
+			const sameDelta = track.axis === 'x' ? dx : dy;
+			const sameMag = Math.abs(sameDelta);
+			if (sameDelta * track.sign <= 0 || sameMag < WHEEL_MOMENTUM_MIN_DELTA) {
+				this.resetWheel();
+				return;
+			}
+
+			clearTimeout(this.wheelIdleTimer);
+			this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
+
+			track.stepAcc += sameMag;
+			if (
+				track.stepAcc >= WHEEL_MOMENTUM_STEP_PX &&
+				now - track.firedAt >= WHEEL_MIN_INTERVAL_MS
+			) {
+				await this.fireWheelStep(track.axis, track.sign, now, true);
+			}
+			return;
+		}
+
+		if (this.wheelTrack?.inMomentum) {
+			this.resetWheel();
+		}
 
 		clearTimeout(this.wheelIdleTimer);
 		this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
 
-		const now = performance.now();
-		if (this.wheelLock) {
-			const lock = this.wheelLock;
-			const sameDelta = lock.axis === 'x' ? dx : dy;
-			const otherDelta = lock.axis === 'x' ? dy : dx;
+		if (this.wheelTrack) {
+			const track = this.wheelTrack;
+			const sameDelta = track.axis === 'x' ? dx : dy;
+			const otherDelta = track.axis === 'x' ? dy : dx;
 			const sameMag = Math.abs(sameDelta);
 			const otherMag = Math.abs(otherDelta);
-			const sameSign = Math.sign(sameDelta);
-			const elapsed = now - lock.firedAt;
 
-			const reversed =
-				elapsed >= WHEEL_REARM_MS &&
-				sameSign !== 0 &&
-				sameSign !== lock.sign &&
-				sameMag >= 4;
-			const switchedAxis =
-				elapsed >= WHEEL_REARM_MS && otherMag > sameMag * 2 && otherMag >= 8;
-
-			if (!reversed && !switchedAxis) {
-				if (sameMag > lock.peak && lock.min === Infinity) {
-					lock.peak = sameMag;
-				} else if (
-					sameMag < lock.peak * 0.6 ||
-					(elapsed > 120 && sameMag < lock.peak)
-				) {
-					lock.min = Math.min(lock.min, sameMag);
-				}
-
-				const resurged =
-					lock.min < Infinity &&
-					sameSign === lock.sign &&
-					sameMag > Math.max(lock.min * 2, 12);
-
-				if (!resurged) {
-					return;
-				}
+			if (sameDelta * track.sign > 0) {
+				track.stepAcc += sameMag;
+				track.revAcc = 0;
+			} else if (sameDelta * track.sign < 0 && sameMag >= otherMag) {
+				track.stepAcc = 0;
+				track.revAcc += sameMag;
 			}
 
-			this.wheelLock = undefined;
+			if (otherMag >= sameMag * 2 && otherDelta !== 0) {
+				if (otherDelta * track.crossAcc < 0) {
+					track.crossAcc = 0;
+				}
+				track.crossAcc += otherDelta;
+			} else if (sameMag > otherMag) {
+				track.crossAcc = 0;
+			}
+
+			if (now - track.firedAt < WHEEL_MIN_INTERVAL_MS) {
+				return;
+			}
+
+			if (track.revAcc >= WHEEL_THRESHOLD) {
+				await this.fireWheelStep(track.axis, -track.sign, now);
+			} else if (Math.abs(track.crossAcc) >= WHEEL_THRESHOLD) {
+				await this.fireWheelStep(
+					track.axis === 'x' ? 'y' : 'x',
+					Math.sign(track.crossAcc),
+					now,
+				);
+			} else if (track.stepAcc >= WHEEL_STEP_PX) {
+				await this.fireWheelStep(track.axis, track.sign, now);
+			}
+			return;
 		}
 
 		this.wheelAccX += dx;
@@ -348,30 +416,11 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		}
 
 		const horizontal = absX > absY;
-		const acc = horizontal ? this.wheelAccX : this.wheelAccY;
-		const direction: DirectionAction = horizontal
-			? acc > 0
-				? 'right'
-				: 'left'
-			: acc > 0
-				? 'down'
-				: 'up';
-
-		this.wheelLock = {
-			axis: horizontal ? 'x' : 'y',
-			sign: Math.sign(acc),
-			peak: Math.abs(horizontal ? dx : dy),
-			min: Infinity,
-			firedAt: now,
-		};
-		this.wheelAccX = 0;
-		this.wheelAccY = 0;
-
-		const actions = this.config[direction] as IActions | undefined;
-		if (actions) {
-			this.fireHapticEvent('light');
-			await this.sendAction('tap_action', actions);
-		}
+		await this.fireWheelStep(
+			horizontal ? 'x' : 'y',
+			Math.sign(horizontal ? this.wheelAccX : this.wheelAccY),
+			now,
+		);
 	}
 
 	disconnectedCallback() {
