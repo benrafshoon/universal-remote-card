@@ -25,8 +25,36 @@ const WHEEL_THRESHOLD = 25;
 const WHEEL_STEP_PX = 180;
 const WHEEL_MOMENTUM_STEP_PX = 550;
 const WHEEL_MOMENTUM_MIN_DELTA = 16;
-const WHEEL_MIN_INTERVAL_MS = 120;
 const WHEEL_IDLE_MS = 160;
+
+const POINTER_STEP_PX = 150;
+
+const TOUCH_STEP_PX = 70;
+const TOUCH_MOMENTUM_STEP_PX = 140;
+const TOUCH_MOMENTUM_INTERVAL_MS = 90;
+const TOUCH_MOMENTUM_DECAY = 0.997;
+const TOUCH_MOMENTUM_START_VELOCITY = 1.2;
+const TOUCH_MOMENTUM_STOP_VELOCITY = 0.7;
+const TOUCH_SAMPLE_WINDOW_MS = 40;
+const TOUCH_MAX_RELEASE_IDLE_MS = 60;
+
+const SCROLL_MIN_INTERVAL_MS = 120;
+
+interface IScrollTrack {
+	axis: 'x' | 'y';
+	sign: number;
+	firedAt: number;
+	stepAcc: number;
+	revAcc: number;
+	crossAcc: number;
+	inMomentum?: boolean;
+}
+
+interface IScrollChannel {
+	accX: number;
+	accY: number;
+	track?: IScrollTrack;
+}
 
 @customElement('remote-touchpad')
 export class RemoteTouchpad extends BaseRemoteElement {
@@ -43,18 +71,14 @@ export class RemoteTouchpad extends BaseRemoteElement {
 	direction?: DirectionAction;
 	fireDragAction: boolean = true;
 
+	pointerScroll: IScrollChannel = { accX: 0, accY: 0 };
+
+	touchScroll: IScrollChannel = { accX: 0, accY: 0 };
+	touchSamples: { x: number; y: number; t: number }[] = [];
+	touchMomentumFrame?: number;
+
 	wheelIdleTimer?: ReturnType<typeof setTimeout>;
-	wheelAccX: number = 0;
-	wheelAccY: number = 0;
-	wheelTrack?: {
-		axis: 'x' | 'y';
-		sign: number;
-		firedAt: number;
-		stepAcc: number;
-		revAcc: number;
-		crossAcc: number;
-		inMomentum: boolean;
-	};
+	wheelScroll: IScrollChannel = { accX: 0, accY: 0 };
 
 	async onClick(e: PointerEvent) {
 		e.stopImmediatePropagation();
@@ -103,16 +127,44 @@ export class RemoteTouchpad extends BaseRemoteElement {
 	}
 
 	async onPointerDown(e: PointerEvent) {
-		super.onPointerDown(e);
-		this.holdStart = true;
-		this.swiping = false;
+		if (e.pointerType === 'mouse' && e.button !== 0) {
+			return;
+		}
+		this.resetWheel();
+		const braked = this.stopTouchMomentum();
+		if (e.pointerType === 'mouse') {
+			try {
+				(e.currentTarget as Element)?.setPointerCapture?.(e.pointerId);
+			} catch {
+				// Ignore if pointer capture is unavailable
+			}
+		}
 
-		if (!this.holdTimer) {
+		super.onPointerDown(e);
+		if (e.pointerType === 'touch' && e.isPrimary) {
+			this.touchSamples = [
+				{ x: e.clientX, y: e.clientY, t: performance.now() },
+			];
+		}
+		this.holdStart = true;
+
+		if (braked) {
+			this.holdMove = true;
+		} else if (!this.holdTimer) {
 			this.setHoldTimer();
 		}
 	}
 
 	async onPointerUp(e: PointerEvent) {
+		if (
+			(e.pointerType === 'mouse' && e.button !== 0) ||
+			(!this.holdStart && !this.holdMove)
+		) {
+			return;
+		}
+		const track = this.touchScroll.track;
+		const samples = this.touchSamples;
+
 		super.onPointerUp(e);
 		if (this.hold || this.holdMove) {
 			e.stopImmediatePropagation();
@@ -127,7 +179,10 @@ export class RemoteTouchpad extends BaseRemoteElement {
 			if (holdMove) {
 				this.holdMove = true;
 			}
-		} else if (!this.holdMove && (!('isPrimary' in e) || e.isPrimary)) {
+			if (e.pointerType === 'touch' && e.isPrimary && !holdMove && track) {
+				this.startTouchMomentum(track, samples);
+			}
+		} else if (e.isPrimary) {
 			await this.onClick(e);
 		}
 	}
@@ -139,15 +194,14 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		super.onPointerMove(e);
 		const multiPrefix = this.getMultiPrefix();
 
-		// Only consider significant enough movement
-		const totalDeltaX = (this.currentX ?? 0) - this.initialX;
-		const totalDeltaY = (this.currentY ?? 0) - this.initialY;
 		if (
 			this.renderTemplate(
 				this.config[`${multiPrefix}drag_action`]?.action ?? 'none',
 			) != 'none'
 		) {
 			// Drag actions
+			const totalDeltaX = (this.currentX ?? 0) - this.initialX;
+			const totalDeltaY = (this.currentY ?? 0) - this.initialY;
 			const sensitivity = this.renderTemplate(
 				this.config[`${multiPrefix}drag_action`]?.touch_threshold ??
 					this.config.drag_action?.touch_threshold ??
@@ -176,31 +230,45 @@ export class RemoteTouchpad extends BaseRemoteElement {
 					await this.sendAction(`${multiPrefix}drag_action`);
 				}
 			}
-		} else {
-			// Swipe actions
+		} else if (e.isPrimary) {
+			// Scroll-physics swipe actions
+			const now = performance.now();
 			const sensitivity = this.renderTemplate(
 				this.config?.touch_threshold ?? SWIPE_THRESHOLD,
 			) as number;
-			if (
-				Math.abs(Math.abs(totalDeltaX) - Math.abs(totalDeltaY)) > sensitivity
-			) {
-				// Directional actions
-				if (Math.abs(totalDeltaX) > Math.abs(totalDeltaY)) {
-					this.direction = totalDeltaX < 0 ? 'left' : 'right';
-				} else {
-					this.direction = totalDeltaY < 0 ? 'up' : 'down';
-				}
-				if (!this.holdMove) {
-					this.fireHapticEvent('light');
-					await this.sendAction(
-						`${multiPrefix}tap_action`,
-						this.getDirectionActions(),
-					);
-					this.holdMove = true;
 
-					if (this.holdTimer) {
-						this.setHoldTimer();
-					}
+			if (e.pointerType === 'touch') {
+				this.touchSamples.push({ x: e.clientX, y: e.clientY, t: now });
+				while (
+					this.touchSamples.length > 2 &&
+					now - this.touchSamples[0].t > TOUCH_SAMPLE_WINDOW_MS
+				) {
+					this.touchSamples.shift();
+				}
+				const hadTrack = Boolean(this.touchScroll.track);
+				await this.advanceScrollChannel(
+					this.touchScroll,
+					-(this.deltaX ?? 0),
+					-(this.deltaY ?? 0),
+					now,
+					sensitivity,
+					TOUCH_STEP_PX,
+				);
+				if (!hadTrack && this.touchScroll.track) {
+					this.cancelHoldForDrag();
+				}
+			} else {
+				const hadTrack = Boolean(this.pointerScroll.track);
+				await this.advanceScrollChannel(
+					this.pointerScroll,
+					-(this.deltaX ?? 0),
+					-(this.deltaY ?? 0),
+					now,
+					sensitivity,
+					POINTER_STEP_PX,
+				);
+				if (!hadTrack && this.pointerScroll.track) {
+					this.cancelHoldForDrag();
 				}
 			}
 		}
@@ -220,8 +288,20 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		this.holdStart = false;
 		this.holdMove = false;
 		this.direction = undefined;
+		this.touchSamples = [];
+		this.resetScrollChannel(this.pointerScroll);
+		this.resetScrollChannel(this.touchScroll);
 
 		super.endAction();
+	}
+
+	cancelHoldForDrag() {
+		this.holdMove = true;
+		clearTimeout(this.holdTimer);
+		clearInterval(this.holdInterval);
+		this.holdTimer = undefined;
+		this.holdInterval = undefined;
+		this.hold = false;
 	}
 
 	getDirectionActions(): IActions {
@@ -277,21 +357,30 @@ export class RemoteTouchpad extends BaseRemoteElement {
 		}, holdTime);
 	}
 
-	resetWheel() {
-		clearTimeout(this.wheelIdleTimer);
-		this.wheelIdleTimer = undefined;
-		this.wheelAccX = 0;
-		this.wheelAccY = 0;
-		this.wheelTrack = undefined;
+	resetScrollChannel(channel: IScrollChannel) {
+		channel.accX = 0;
+		channel.accY = 0;
+		channel.track = undefined;
 	}
 
-	async fireWheelStep(
+	async sendDirection(axis: 'x' | 'y', sign: number) {
+		const direction: DirectionAction =
+			axis === 'x' ? (sign > 0 ? 'right' : 'left') : sign > 0 ? 'down' : 'up';
+		const actions = this.config[direction] as IActions | undefined;
+		if (actions) {
+			this.fireHapticEvent('light');
+			await this.sendAction(`${this.getMultiPrefix()}tap_action`, actions);
+		}
+	}
+
+	async fireScrollStep(
+		channel: IScrollChannel,
 		axis: 'x' | 'y',
 		sign: number,
 		now: number,
 		inMomentum: boolean = false,
 	) {
-		this.wheelTrack = {
+		channel.track = {
 			axis,
 			sign,
 			firedAt: now,
@@ -300,72 +389,22 @@ export class RemoteTouchpad extends BaseRemoteElement {
 			crossAcc: 0,
 			inMomentum,
 		};
-		this.wheelAccX = 0;
-		this.wheelAccY = 0;
+		channel.accX = 0;
+		channel.accY = 0;
 
-		const direction: DirectionAction =
-			axis === 'x' ? (sign > 0 ? 'right' : 'left') : sign > 0 ? 'down' : 'up';
-		const actions = this.config[direction] as IActions | undefined;
-		if (actions) {
-			this.fireHapticEvent('light');
-			await this.sendAction('tap_action', actions);
-		}
+		await this.sendDirection(axis, sign);
 	}
 
-	@eventOptions({ passive: false })
-	async onWheel(e: WheelEvent & { readonly momentum?: boolean }) {
-		if (e.ctrlKey) {
-			return;
-		}
-		if (e.cancelable) {
-			e.preventDefault();
-		}
-		e.stopPropagation();
-
-		const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
-		const dx = e.deltaX * scale;
-		const dy = e.deltaY * scale;
-		const now = performance.now();
-
-		if (e.momentum) {
-			const track = this.wheelTrack;
-			if (!track) {
-				return;
-			}
-			if (!track.inMomentum) {
-				track.inMomentum = true;
-				track.stepAcc = 0;
-			}
-
-			const sameDelta = track.axis === 'x' ? dx : dy;
-			const sameMag = Math.abs(sameDelta);
-			if (sameDelta * track.sign <= 0 || sameMag < WHEEL_MOMENTUM_MIN_DELTA) {
-				this.resetWheel();
-				return;
-			}
-
-			clearTimeout(this.wheelIdleTimer);
-			this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
-
-			track.stepAcc += sameMag;
-			if (
-				track.stepAcc >= WHEEL_MOMENTUM_STEP_PX &&
-				now - track.firedAt >= WHEEL_MIN_INTERVAL_MS
-			) {
-				await this.fireWheelStep(track.axis, track.sign, now, true);
-			}
-			return;
-		}
-
-		if (this.wheelTrack?.inMomentum) {
-			this.resetWheel();
-		}
-
-		clearTimeout(this.wheelIdleTimer);
-		this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
-
-		if (this.wheelTrack) {
-			const track = this.wheelTrack;
+	async advanceScrollChannel(
+		channel: IScrollChannel,
+		dx: number,
+		dy: number,
+		now: number,
+		threshold: number,
+		stepPx: number,
+	) {
+		const track = channel.track;
+		if (track) {
 			const sameDelta = track.axis === 'x' ? dx : dy;
 			const otherDelta = track.axis === 'x' ? dy : dx;
 			const sameMag = Math.abs(sameDelta);
@@ -388,43 +427,182 @@ export class RemoteTouchpad extends BaseRemoteElement {
 				track.crossAcc = 0;
 			}
 
-			if (now - track.firedAt < WHEEL_MIN_INTERVAL_MS) {
+			if (now - track.firedAt < SCROLL_MIN_INTERVAL_MS) {
 				return;
 			}
 
-			if (track.revAcc >= WHEEL_THRESHOLD) {
-				await this.fireWheelStep(track.axis, -track.sign, now);
-			} else if (Math.abs(track.crossAcc) >= WHEEL_THRESHOLD) {
-				await this.fireWheelStep(
+			if (track.revAcc >= threshold) {
+				await this.fireScrollStep(channel, track.axis, -track.sign, now);
+			} else if (Math.abs(track.crossAcc) >= threshold) {
+				await this.fireScrollStep(
+					channel,
 					track.axis === 'x' ? 'y' : 'x',
 					Math.sign(track.crossAcc),
 					now,
 				);
-			} else if (track.stepAcc >= WHEEL_STEP_PX) {
-				await this.fireWheelStep(track.axis, track.sign, now);
+			} else if (track.stepAcc >= stepPx) {
+				await this.fireScrollStep(channel, track.axis, track.sign, now);
 			}
 			return;
 		}
 
-		this.wheelAccX += dx;
-		this.wheelAccY += dy;
+		channel.accX += dx;
+		channel.accY += dy;
 
-		const absX = Math.abs(this.wheelAccX);
-		const absY = Math.abs(this.wheelAccY);
-		if (Math.max(absX, absY) < WHEEL_THRESHOLD) {
+		const absX = Math.abs(channel.accX);
+		const absY = Math.abs(channel.accY);
+		if (Math.max(absX, absY) < threshold) {
 			return;
 		}
 
 		const horizontal = absX > absY;
-		await this.fireWheelStep(
+		await this.fireScrollStep(
+			channel,
 			horizontal ? 'x' : 'y',
-			Math.sign(horizontal ? this.wheelAccX : this.wheelAccY),
+			Math.sign(horizontal ? channel.accX : channel.accY),
 			now,
+		);
+	}
+
+	stopTouchMomentum(): boolean {
+		if (this.touchMomentumFrame === undefined) {
+			return false;
+		}
+		cancelAnimationFrame(this.touchMomentumFrame);
+		this.touchMomentumFrame = undefined;
+		return true;
+	}
+
+	startTouchMomentum(
+		track: IScrollTrack,
+		samples: { x: number; y: number; t: number }[],
+	) {
+		if (samples.length < 2) {
+			return;
+		}
+		const now = performance.now();
+		const last = samples[samples.length - 1];
+		if (now - last.t > TOUCH_MAX_RELEASE_IDLE_MS) {
+			return;
+		}
+
+		const first = samples[0];
+		const dt = Math.max(last.t - first.t, 8);
+		const delta = -(track.axis === 'x' ? last.x - first.x : last.y - first.y);
+		const velocity = delta / dt;
+		if (
+			velocity * track.sign <= 0 ||
+			Math.abs(velocity) < TOUCH_MOMENTUM_START_VELOCITY
+		) {
+			return;
+		}
+
+		const { axis, sign } = track;
+		let speed = Math.abs(velocity);
+		let prevNow = now;
+		let acc = 0;
+		let firedAt = track.firedAt;
+
+		const step = (frameNow: number) => {
+			const frameDt = Math.min(Math.max(frameNow - prevNow, 0), 50);
+			prevNow = frameNow;
+
+			acc += speed * frameDt;
+			if (
+				acc >= TOUCH_MOMENTUM_STEP_PX &&
+				frameNow - firedAt >= TOUCH_MOMENTUM_INTERVAL_MS
+			) {
+				acc = 0;
+				firedAt = frameNow;
+				void this.sendDirection(axis, sign);
+			}
+
+			speed *= Math.pow(TOUCH_MOMENTUM_DECAY, frameDt);
+			if (speed < TOUCH_MOMENTUM_STOP_VELOCITY) {
+				this.stopTouchMomentum();
+				return;
+			}
+			this.touchMomentumFrame = requestAnimationFrame(step);
+		};
+
+		this.touchMomentumFrame = requestAnimationFrame(step);
+	}
+
+	resetWheel() {
+		clearTimeout(this.wheelIdleTimer);
+		this.wheelIdleTimer = undefined;
+		this.resetScrollChannel(this.wheelScroll);
+	}
+
+	@eventOptions({ passive: false })
+	async onWheel(e: WheelEvent & { readonly momentum?: boolean }) {
+		if (e.ctrlKey) {
+			return;
+		}
+		if (e.cancelable) {
+			e.preventDefault();
+		}
+		e.stopPropagation();
+
+		const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
+		const dx = e.deltaX * scale;
+		const dy = e.deltaY * scale;
+		const now = performance.now();
+
+		if (e.momentum) {
+			const track = this.wheelScroll.track;
+			if (!track) {
+				this.resetWheel();
+				return;
+			}
+			if (!track.inMomentum) {
+				track.inMomentum = true;
+				track.stepAcc = 0;
+			}
+			const sameDelta = track.axis === 'x' ? dx : dy;
+			const sameMag = Math.abs(sameDelta);
+			if (sameDelta * track.sign <= 0 || sameMag < WHEEL_MOMENTUM_MIN_DELTA) {
+				this.resetWheel();
+				return;
+			}
+			clearTimeout(this.wheelIdleTimer);
+			this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
+			track.stepAcc += sameMag;
+			if (
+				track.stepAcc >= WHEEL_MOMENTUM_STEP_PX &&
+				now - track.firedAt >= SCROLL_MIN_INTERVAL_MS
+			) {
+				await this.fireScrollStep(
+					this.wheelScroll,
+					track.axis,
+					track.sign,
+					now,
+					true,
+				);
+			}
+			return;
+		}
+
+		if (this.wheelScroll.track?.inMomentum) {
+			this.resetWheel();
+		}
+
+		clearTimeout(this.wheelIdleTimer);
+		this.wheelIdleTimer = setTimeout(() => this.resetWheel(), WHEEL_IDLE_MS);
+
+		await this.advanceScrollChannel(
+			this.wheelScroll,
+			dx,
+			dy,
+			now,
+			WHEEL_THRESHOLD,
+			WHEEL_STEP_PX,
 		);
 	}
 
 	disconnectedCallback() {
 		this.resetWheel();
+		this.stopTouchMomentum();
 		super.disconnectedCallback();
 	}
 
@@ -515,6 +693,29 @@ export class RemoteTouchpad extends BaseRemoteElement {
 	}
 
 	async onKey(e: KeyboardEvent) {
+		if (DIRECTION_KEYS.includes(e.key)) {
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			if (!e.repeat) {
+				if (e.type == 'keydown') {
+					this.pointers = e.shiftKey ? 2 : 1;
+					this.pressed = true;
+					this.direction = e.key
+						.replace('Arrow', '')
+						.toLowerCase() as DirectionAction;
+					this.setHoldTimer();
+					this.fireHapticEvent('light');
+					await this.sendAction(
+						`${this.getMultiPrefix()}tap_action`,
+						this.getDirectionActions(),
+					);
+				} else {
+					this.endAction();
+				}
+			}
+			return;
+		}
+
 		if (NAVIGATION_KEYS.includes(e.key)) {
 			e.preventDefault();
 			e.stopImmediatePropagation();
@@ -532,28 +733,6 @@ export class RemoteTouchpad extends BaseRemoteElement {
 						clientY: 64,
 					}),
 				);
-				if (direction == 'Up') {
-					this.holdMove = false;
-				}
-
-				if (direction == 'Down' && DIRECTION_KEYS.includes(e.key)) {
-					e.preventDefault();
-
-					if (!e.repeat) {
-						await this.onPointerMove(
-							new window.PointerEvent('pointermove', {
-								...e,
-								isPrimary: true,
-								clientX:
-									64 +
-									(e.key == 'ArrowRight' ? 32 : e.key == 'ArrowLeft' ? -32 : 0),
-								clientY:
-									64 +
-									(e.key == 'ArrowUp' ? -32 : e.key == 'ArrowDown' ? 32 : 0),
-							}),
-						);
-					}
-				}
 			}
 		}
 	}
